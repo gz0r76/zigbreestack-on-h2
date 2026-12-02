@@ -12,7 +12,7 @@
 #include "nvs_flash.h"
 #include "driver/uart.h"
 #include "esp_zigbee_core.h"
-#include "esp_zigbee_platform.h"
+#include "platform/esp_zigbee_platform.h"
 #include "ha/esp_zigbee_ha_standard.h"
 
 #define UART_PORT UART_NUM_1
