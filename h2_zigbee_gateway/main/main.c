@@ -1,4 +1,4 @@
-/* ESP32-H2 Zigbee-to-UART gateway v4.1 (ESP-IDF 5.5, ESP-Zigbee-SDK 1.x).
+/* ESP32-H2 Zigbee-to-UART gateway v4.2 (ESP-IDF 5.5, ESP-Zigbee-SDK 1.x).
  * Build-tested: NO. Verify GitHub Actions before flashing.
  * Coordinator, joining, interview, paced reads, bind + configure reporting,
  * TS0201 _TZ3000_yupc0pb7 humidity quirk, IEEE-tagged JSON.
@@ -28,13 +28,14 @@
 #define CHANNEL_MASK (1UL << 15)
 #define MAX_DEVICES 12
 #define TEST_NWK 0xCA6C /* Last observed; will be replaced on device announce */
-#define READ_STEP_MS 1200
+#define READ_STEP_MS 2500
+#define BIND_GAP_MS 3000
 #define START_DELAY_MS 5000
 #define ESP_ZB_ZC_CONFIG() { .esp_zb_role=ESP_ZB_DEVICE_TYPE_COORDINATOR, .install_code_policy=false, .nwk_cfg.zczr_cfg={.max_children=MAX_CHILDREN} }
 #define ESP_ZB_DEFAULT_RADIO_CONFIG() { .radio_mode=ZB_RADIO_MODE_NATIVE }
 #define ESP_ZB_DEFAULT_HOST_CONFIG() { .host_connection_mode=ZB_HOST_CONNECTION_MODE_NONE }
 
-static const char *TAG="H2_ZB_V41";
+static const char *TAG="H2_ZB_V42";
 static const uint8_t test_ieee[8]={0xE6,0xB2,0x07,0x0B,0xA8,0x38,0xC1,0xA4};
 typedef struct {
     bool used;
@@ -88,6 +89,7 @@ static void publish_identity(device_t *d) {
  * depend on receiving a response before advancing: sleepy sensors can delay
  * or drop responses. Do not call Zigbee APIs from a FreeRTOS timer task. */
 static void read_tick(uint8_t index);
+static void start_binding(device_t *d);
 static void start_reads(device_t *d) {
     if(!d || !d->ep || d->reading) return;
     d->reading=true; d->read_step=0;
@@ -117,7 +119,8 @@ static void read_tick(uint8_t index) {
         return;
     }
     d->reading=false;
-    ESP_LOGI(TAG,"Read sequence completed for NWK=0x%04X",d->nwk);
+    ESP_LOGI(TAG,"Read sequence completed for NWK=0x%04X; binding follows",d->nwk);
+    start_binding(d);
 }
 
 /* Binding: sensor server cluster -> coordinator IEEE, endpoint 1.
@@ -169,14 +172,29 @@ static void config_reporting(device_t *d, uint16_t cluster) {
     ESP_LOGI(TAG, "Configure reporting NWK=0x%04X EP=%u cluster=0x%04X sequence=%u",
              d->nwk, d->ep, cluster, (unsigned)sequence);
 }
+static void config_tick(uint8_t index);
 static void bind_cb(esp_zb_zdp_status_t status,void *ctx) {
     device_t *d=ctx;
     if(!d || !d->used) return;
     uint16_t cluster=bind_cluster(d,d->bind_step);
     ESP_LOGI(TAG,"Bind response NWK=0x%04X cluster=0x%04X status=%u",d->nwk,cluster,(unsigned)status);
-    if(status==ESP_ZB_ZDP_STATUS_SUCCESS && cluster) config_reporting(d,cluster);
+    if(status==ESP_ZB_ZDP_STATUS_SUCCESS && cluster) {
+        /* Configure reporting after bind response, not simultaneously with next bind. */
+        esp_zb_scheduler_alarm(config_tick,(uint8_t)(d-devices),BIND_GAP_MS);
+    } else {
+        ESP_LOGW(TAG,"Bind failed; cluster 0x%04X will not be configured",cluster);
+        d->bind_step++;
+        esp_zb_scheduler_alarm(bind_next,(uint8_t)(d-devices),BIND_GAP_MS);
+    }
+}
+static void config_tick(uint8_t index) {
+    if(index>=MAX_DEVICES) return;
+    device_t *d=&devices[index];
+    if(!d->used || !d->binding) return;
+    uint16_t cluster=bind_cluster(d,d->bind_step);
+    if(cluster) config_reporting(d,cluster);
     d->bind_step++;
-    esp_zb_scheduler_alarm(bind_next,(uint8_t)(d-devices),READ_STEP_MS);
+    esp_zb_scheduler_alarm(bind_next,index,BIND_GAP_MS);
 }
 static void bind_next(uint8_t index) {
     if(index>=MAX_DEVICES) return;
@@ -199,7 +217,7 @@ static void bind_next(uint8_t index) {
 static void start_binding(device_t *d) {
     if(!d || !d->ep || d->binding) return;
     d->binding=true; d->bind_step=0;
-    esp_zb_scheduler_alarm(bind_next,(uint8_t)(d-devices),2000);
+    esp_zb_scheduler_alarm(bind_next,(uint8_t)(d-devices),BIND_GAP_MS);
 }
 
 typedef struct { uint16_t nwk; uint8_t ep; } interview_t;
@@ -219,8 +237,7 @@ static void simple_cb(esp_zb_zdp_status_t status,esp_zb_af_simple_desc_1_1_t *de
         }
         if(temp || hum) {
             d->ep=desc->endpoint; d->temp=temp; d->hum=hum; d->batt=batt;
-            start_reads(d);
-            start_binding(d);
+            start_reads(d); /* Do not overlap ZCL reads with ZDO binds */
         }
     } else ESP_LOGW(TAG,"Descriptor failed NWK=0x%04X EP=%u status=%u",ctx->nwk,ctx->ep,(unsigned)status);
     free(ctx);
@@ -295,6 +312,7 @@ static esp_err_t action_handler(esp_zb_core_action_callback_id_t id,const void *
         }
     } else if(id==ESP_ZB_CORE_CMD_READ_ATTR_RESP_CB_ID) {
         const esp_zb_zcl_cmd_read_attr_resp_message_t *m=message;
+        if(m) ESP_LOGI(TAG,"Read response cluster=0x%04X status=%u",m->info.cluster,(unsigned)m->info.status);
         if(m && m->info.status==ESP_ZB_ZCL_STATUS_SUCCESS) {
             device_t *d=by_nwk(m->info.src_address.u.short_addr);
             if(d) for(esp_zb_zcl_read_attr_resp_variable_t *v=m->variables;v;v=v->next)
@@ -373,7 +391,7 @@ void app_main(void) {
     ESP_ERROR_CHECK(uart_driver_install(UART_PORT,2048,2048,0,NULL,0));
     ESP_ERROR_CHECK(uart_param_config(UART_PORT,&uart));
     ESP_ERROR_CHECK(uart_set_pin(UART_PORT,UART_TX_GPIO,UART_RX_GPIO,UART_PIN_NO_CHANGE,UART_PIN_NO_CHANGE));
-    ESP_LOGI(TAG,"Zigbee coordinator v4.1 starting");
+    ESP_LOGI(TAG,"Zigbee coordinator v4.2 starting");
     uart_line("{\"event\":\"boot\",\"version\":4}");
     if(xTaskCreate(zigbee_task,"zigbee",8192,NULL,5,NULL)!=pdPASS) ESP_LOGE(TAG,"Zigbee task creation failed");
 }
