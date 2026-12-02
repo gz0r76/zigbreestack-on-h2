@@ -122,8 +122,7 @@ static void active_cb(esp_zb_zdp_status_t status, uint8_t ep_count, uint8_t *eps
             esp_zb_zdo_simple_desc_req_param_t req={0};
             req.addr_of_interest=ctx->nwk;
             req.endpoint=eps[i];
-            esp_err_t err=esp_zb_zdo_simple_desc_req(&req,simple_cb,next);
-            if(err!=ESP_OK) { ESP_LOGW(TAG,"Simple descriptor request failed: %s",esp_err_to_name(err)); free(next); }
+            esp_zb_zdo_simple_desc_req(&req, simple_cb, next);
         }
     }
     free(ctx);
@@ -134,8 +133,7 @@ static void start_interview(uint16_t nwk) {
     ctx->nwk=nwk;
     esp_zb_zdo_active_ep_req_param_t req={0};
     req.addr_of_interest=nwk;
-    esp_err_t err=esp_zb_zdo_active_ep_req(&req,active_cb,ctx);
-    if(err!=ESP_OK) { ESP_LOGW(TAG,"Active EP request failed: %s",esp_err_to_name(err)); free(ctx); }
+    esp_zb_zdo_active_ep_req(&req, active_cb, ctx);
 }
 
 static void print_zcl(uint16_t cluster,uint16_t attr,const void *value,uint16_t size) {
