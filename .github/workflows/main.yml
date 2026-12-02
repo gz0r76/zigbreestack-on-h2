@@ -22,7 +22,7 @@ jobs:
         with:
           esp_idf_version: v5.5
           target: esp32h2
-          path: .
+          path: h2_zigbee_gateway
           command: idf.py build
 
       - name: Collect flashable binaries and flash arguments
