@@ -1,4 +1,4 @@
-/* ESP32-H2 Zigbee-to-UART gateway v4.5 (ESP-IDF 5.5, ESP-Zigbee-SDK 1.x).
+/* ESP32-H2 Zigbee-to-UART gateway v4.6 (ESP-IDF 5.5, ESP-Zigbee-SDK 1.x).
  * Build-tested: NO. Verify GitHub Actions before flashing.
  * Coordinator, joining, interview, paced reads, bind + configure reporting,
  * TS0201 _TZ3000_yupc0pb7 humidity quirk, IEEE-tagged JSON.
@@ -36,7 +36,7 @@
 #define ESP_ZB_DEFAULT_RADIO_CONFIG() { .radio_mode=ZB_RADIO_MODE_NATIVE }
 #define ESP_ZB_DEFAULT_HOST_CONFIG() { .host_connection_mode=ZB_HOST_CONNECTION_MODE_NONE }
 
-static const char *TAG="H2_ZB_V45";
+static const char *TAG="H2_ZB_V46";
 static const uint8_t test_ieee[8]={0xE6,0xB2,0x07,0x0B,0xA8,0x38,0xC1,0xA4};
 typedef struct {
     bool used;
@@ -127,6 +127,7 @@ static void save_binding_state(device_t *d) {
     else ESP_LOGI(TAG,"Saved bind flags key=%s flags=0x%02X",key,flags);
     nvs_close(h);
 }
+static void registry_save(void);
 static device_t *remember(uint16_t nwk,const uint8_t *ieee) {
     device_t *d=by_ieee(ieee);
     if(!d) for(int i=0;i<MAX_DEVICES;i++) if(!devices[i].used) {
@@ -138,6 +139,87 @@ static device_t *remember(uint16_t nwk,const uint8_t *ieee) {
         if(fresh) load_binding_state(d);
     }
     return d;
+}
+/* Persistent registry format is versioned, independent of NWK bindings.
+ * Never erase Zigbee storage on upgrade. NVS namespace: zb_devreg. */
+#define REG_MAGIC 0x5A423436UL
+#define REG_VERSION 1
+#define REG_KEY "registry"
+typedef struct {
+    uint8_t ieee[8];
+    uint16_t nwk;
+    uint8_t ep;
+    uint8_t clusters; /* bit0 temp, bit1 humidity, bit2 battery */
+    char manufacturer[40];
+    char model[32];
+} reg_entry_t;
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t count;
+    reg_entry_t entry[MAX_DEVICES];
+} reg_blob_t;
+static void registry_save(void) {
+    reg_blob_t blob={.magic=REG_MAGIC,.version=REG_VERSION};
+    for(int i=0;i<MAX_DEVICES;i++) {
+        device_t *d=&devices[i];
+        if(!d->used) continue;
+        reg_entry_t *e=&blob.entry[blob.count++];
+        memcpy(e->ieee,d->ieee,8); e->nwk=d->nwk; e->ep=d->ep;
+        e->clusters=(d->temp?1:0)|(d->hum?2:0)|(d->batt?4:0);
+        memcpy(e->manufacturer,d->manufacturer,sizeof(e->manufacturer));
+        memcpy(e->model,d->model,sizeof(e->model));
+    }
+    nvs_handle_t h;
+    esp_err_t err=nvs_open("zb_devreg",NVS_READWRITE,&h);
+    if(err!=ESP_OK) { ESP_LOGE(TAG,"Registry NVS open failed: %s",esp_err_to_name(err)); return; }
+    err=nvs_set_blob(h,REG_KEY,&blob,sizeof(blob));
+    if(err==ESP_OK) err=nvs_commit(h);
+    nvs_close(h);
+    if(err!=ESP_OK) ESP_LOGE(TAG,"Registry save failed: %s",esp_err_to_name(err));
+    else ESP_LOGI(TAG,"Saved device registry: %u devices",(unsigned)blob.count);
+}
+static void registry_load(void) {
+    nvs_handle_t h;
+    if(nvs_open("zb_devreg",NVS_READONLY,&h)!=ESP_OK) return;
+    reg_blob_t blob={0}; size_t size=sizeof(blob);
+    esp_err_t err=nvs_get_blob(h,REG_KEY,&blob,&size);
+    nvs_close(h);
+    if(err!=ESP_OK || size!=sizeof(blob) || blob.magic!=REG_MAGIC ||
+       blob.version!=REG_VERSION || blob.count>MAX_DEVICES) {
+        ESP_LOGW(TAG,"No compatible saved registry"); return;
+    }
+    for(unsigned i=0;i<blob.count;i++) {
+        reg_entry_t *e=&blob.entry[i];
+        device_t *d=remember(e->nwk,e->ieee);
+        if(!d) break;
+        d->ep=e->ep;
+        d->temp=(e->clusters&1)!=0; d->hum=(e->clusters&2)!=0;
+        d->batt=(e->clusters&4)!=0;
+        memcpy(d->manufacturer,e->manufacturer,sizeof(d->manufacturer));
+        memcpy(d->model,e->model,sizeof(d->model));
+        d->manufacturer[sizeof(d->manufacturer)-1]=0;
+        d->model[sizeof(d->model)-1]=0;
+        d->manufacturer_known=d->manufacturer[0]!=0;
+        d->model_known=d->model[0]!=0;
+        d->quirk_humidity_x10=d->manufacturer_known && d->model_known &&
+            !strcmp(d->manufacturer,"_TZ3000_yupc0pb7") && !strcmp(d->model,"TS0201");
+        ESP_LOGI(TAG,"Restored device NWK=0x%04X EP=%u",d->nwk,d->ep);
+    }
+    ESP_LOGI(TAG,"Loaded device registry: %u devices",(unsigned)blob.count);
+}
+static void registry_migrate_known_sensor(void) {
+    if(by_ieee(test_ieee)) return;
+    device_t *d=remember(TEST_NWK,test_ieee);
+    if(!d) return;
+    /* One-time migration of previously confirmed test sensor only.
+     * Its NWK address is last known; announce will refresh it. */
+    d->ep=1; d->temp=true; d->hum=true; d->batt=true;
+    strcpy(d->manufacturer,"_TZ3000_yupc0pb7");
+    strcpy(d->model,"TS0201");
+    d->manufacturer_known=d->model_known=d->quirk_humidity_x10=true;
+    ESP_LOGI(TAG,"Migrated known TS0201 IEEE to persistent registry");
+    registry_save();
 }
 static void publish_number(device_t *d,const char *metric,double value) {
     char id[32],line[200];
@@ -324,6 +406,7 @@ static void simple_cb(esp_zb_zdp_status_t status,esp_zb_af_simple_desc_1_1_t *de
         if(temp || hum) {
             d->ep=desc->endpoint; d->temp=temp; d->hum=hum; d->batt=batt;
             save_binding_state(d);
+            registry_save();
             if(!d->manufacturer_known || !d->model_known) {
                 start_reads(d); /* Identify before publishing humidity */
             } else {
@@ -378,6 +461,7 @@ static void handle_value(device_t *d,uint16_t cluster,uint16_t attr,const void *
         ESP_LOGI(TAG,"Device 0x%04X %s=%s quirk_humidity_x10=%u",d->nwk,attr==4?"manufacturer":"model",dst,d->quirk_humidity_x10);
         if(d->manufacturer_known && d->model_known) {
             publish_identity(d);
+            registry_save();
             if(d->humidity_pending) {
                 d->humidity_pending=false;
                 double humidity=d->humidity_raw/100.0;
@@ -478,6 +562,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal) {
         snprintf(line,sizeof(line),"{\"event\":\"join\",\"ieee\":\"%s\",\"nwk\":\"%04X\"}",id,a->device_short_addr);
         uart_line(line);
         device_t *d=remember(a->device_short_addr,a->ieee_addr);
+        if(d) registry_save();
         if(d) {
             if(d->ep && (d->temp || d->hum || d->batt)) {
                 ESP_LOGI(TAG,"Known device awake; retry missing binds (temperature preserved)");
@@ -507,12 +592,14 @@ void app_main(void) {
         ESP_ERROR_CHECK(nvs_flash_erase()); err=nvs_flash_init();
     }
     ESP_ERROR_CHECK(err);
+    registry_load();
+    registry_migrate_known_sensor();
     uart_config_t uart={.baud_rate=115200,.data_bits=UART_DATA_8_BITS,.parity=UART_PARITY_DISABLE,
         .stop_bits=UART_STOP_BITS_1,.flow_ctrl=UART_HW_FLOWCTRL_DISABLE,.source_clk=UART_SCLK_DEFAULT};
     ESP_ERROR_CHECK(uart_driver_install(UART_PORT,2048,2048,0,NULL,0));
     ESP_ERROR_CHECK(uart_param_config(UART_PORT,&uart));
     ESP_ERROR_CHECK(uart_set_pin(UART_PORT,UART_TX_GPIO,UART_RX_GPIO,UART_PIN_NO_CHANGE,UART_PIN_NO_CHANGE));
-    ESP_LOGI(TAG,"Zigbee coordinator v4.5 starting");
-    uart_line("{\"event\":\"boot\",\"version\":4}");
+    ESP_LOGI(TAG,"Zigbee coordinator v4.6 starting");
+    uart_line("{\"event\":\"boot\",\"version\":46}");
     if(xTaskCreate(zigbee_task,"zigbee",8192,NULL,5,NULL)!=pdPASS) ESP_LOGE(TAG,"Zigbee task creation failed");
 }
