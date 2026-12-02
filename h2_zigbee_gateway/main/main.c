@@ -1,4 +1,4 @@
-/* ESP32-H2 Zigbee-to-UART gateway v4 (ESP-IDF 5.5, ESP-Zigbee-SDK 1.x).
+/* ESP32-H2 Zigbee-to-UART gateway v4.1 (ESP-IDF 5.5, ESP-Zigbee-SDK 1.x).
  * Build-tested: NO. Verify GitHub Actions before flashing.
  * Coordinator, joining, interview, paced reads, bind + configure reporting,
  * TS0201 _TZ3000_yupc0pb7 humidity quirk, IEEE-tagged JSON.
@@ -34,7 +34,7 @@
 #define ESP_ZB_DEFAULT_RADIO_CONFIG() { .radio_mode=ZB_RADIO_MODE_NATIVE }
 #define ESP_ZB_DEFAULT_HOST_CONFIG() { .host_connection_mode=ZB_HOST_CONNECTION_MODE_NONE }
 
-static const char *TAG="H2_ZB_V4";
+static const char *TAG="H2_ZB_V41";
 static const uint8_t test_ieee[8]={0xE6,0xB2,0x07,0x0B,0xA8,0x38,0xC1,0xA4};
 typedef struct {
     bool used;
@@ -129,22 +129,45 @@ static uint16_t bind_cluster(device_t *d,uint8_t step) {
     return 0;
 }
 static void bind_next(uint8_t index);
-static void config_reporting(device_t *d,uint16_t cluster) {
-    if(cluster!=0x0402 && cluster!=0x0405 && cluster!=0x0001) return;
-    esp_zb_zcl_config_report_cmd_t cmd={0};
-    cmd.address_mode=ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
-    cmd.zcl_basic_cmd.src_endpoint=COORD_EP;
-    cmd.zcl_basic_cmd.dst_endpoint=d->ep;
-    cmd.zcl_basic_cmd.dst_addr_u.addr_short=d->nwk;
-    cmd.clusterID=cluster;
-    cmd.attributeID=(cluster==0x0001)?0x0021:0x0000;
-    cmd.attrType=(cluster==0x0402)?ESP_ZB_ZCL_ATTR_TYPE_S16:
-                 (cluster==0x0405)?ESP_ZB_ZCL_ATTR_TYPE_U16:ESP_ZB_ZCL_ATTR_TYPE_U8;
-    cmd.min_interval=30;
-    cmd.max_interval=600;
-    cmd.reportable_change=(cluster==0x0001)?2:50;
-    esp_err_t err=esp_zb_zcl_config_report_cmd_req(&cmd);
-    ESP_LOGI(TAG,"Configure reporting NWK=0x%04X cluster=0x%04X: %s",d->nwk,cluster,esp_err_to_name(err));
+static void config_reporting(device_t *d, uint16_t cluster) {
+    if (!d || !d->ep) return;
+    if (cluster != 0x0402 && cluster != 0x0405 && cluster != 0x0001) return;
+
+    /* Keep reportable-change storage valid for the duration of the call. */
+    static int16_t temperature_change = 50; /* 0.50 C */
+    static uint16_t humidity_change = 50;   /* ZCL raw units */
+    static uint8_t battery_change = 2;      /* 1 percent */
+
+    esp_zb_zcl_config_report_record_t record = {0};
+    record.direction = ESP_ZB_ZCL_REPORT_DIRECTION_SEND;
+    record.attributeID = (cluster == 0x0001) ? 0x0021 : 0x0000;
+    record.min_interval = 30;
+    record.max_interval = 600;
+
+    if (cluster == 0x0402) {
+        record.attrType = ESP_ZB_ZCL_ATTR_TYPE_S16;
+        record.reportable_change = &temperature_change;
+    } else if (cluster == 0x0405) {
+        record.attrType = ESP_ZB_ZCL_ATTR_TYPE_U16;
+        record.reportable_change = &humidity_change;
+    } else {
+        record.attrType = ESP_ZB_ZCL_ATTR_TYPE_U8;
+        record.reportable_change = &battery_change;
+    }
+
+    esp_zb_zcl_config_report_cmd_t cmd = {0};
+    cmd.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    cmd.zcl_basic_cmd.src_endpoint = COORD_EP;
+    cmd.zcl_basic_cmd.dst_endpoint = d->ep;
+    cmd.zcl_basic_cmd.dst_addr_u.addr_short = d->nwk;
+    cmd.clusterID = cluster;
+    cmd.direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV;
+    cmd.record_number = 1;
+    cmd.record_field = &record;
+
+    uint8_t sequence = esp_zb_zcl_config_report_cmd_req(&cmd);
+    ESP_LOGI(TAG, "Configure reporting NWK=0x%04X EP=%u cluster=0x%04X sequence=%u",
+             d->nwk, d->ep, cluster, (unsigned)sequence);
 }
 static void bind_cb(esp_zb_zdp_status_t status,void *ctx) {
     device_t *d=ctx;
@@ -350,7 +373,7 @@ void app_main(void) {
     ESP_ERROR_CHECK(uart_driver_install(UART_PORT,2048,2048,0,NULL,0));
     ESP_ERROR_CHECK(uart_param_config(UART_PORT,&uart));
     ESP_ERROR_CHECK(uart_set_pin(UART_PORT,UART_TX_GPIO,UART_RX_GPIO,UART_PIN_NO_CHANGE,UART_PIN_NO_CHANGE));
-    ESP_LOGI(TAG,"Zigbee coordinator v4 starting");
+    ESP_LOGI(TAG,"Zigbee coordinator v4.1 starting");
     uart_line("{\"event\":\"boot\",\"version\":4}");
     if(xTaskCreate(zigbee_task,"zigbee",8192,NULL,5,NULL)!=pdPASS) ESP_LOGE(TAG,"Zigbee task creation failed");
 }
