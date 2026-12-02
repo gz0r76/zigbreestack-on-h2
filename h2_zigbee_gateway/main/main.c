@@ -15,6 +15,29 @@
 #include "platform/esp_zigbee_platform.h"
 #include "ha/esp_zigbee_ha_standard.h"
 
+
+/* Zigbee Coordinator configuration */
+
+#define MAX_CHILDREN 20
+
+#define ESP_ZB_ZC_CONFIG()                          \
+{                                                   \
+    .esp_zb_role = ESP_ZB_DEVICE_TYPE_COORDINATOR,  \
+    .install_code_policy = false,                   \
+    .nwk_cfg.zczr_cfg = {                           \
+        .max_children = MAX_CHILDREN,               \
+    },                                              \
+}
+
+#define ESP_ZB_DEFAULT_RADIO_CONFIG()               \
+{                                                   \
+    .radio_mode = RADIO_MODE_NATIVE,                \
+}
+
+#define ESP_ZB_DEFAULT_HOST_CONFIG()                \
+{                                                   \
+    .host_connection_mode = HOST_CONNECTION_MODE_NONE, \
+}
 #define UART_PORT UART_NUM_1
 #define UART_TX_GPIO 5   /* CHANGE after checking your Super Mini pinout */
 #define UART_RX_GPIO 4   /* CHANGE after checking your Super Mini pinout */
