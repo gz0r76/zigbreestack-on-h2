@@ -1,13 +1,13 @@
-/* ESP32-H2 Super Mini Zigbee coordinator v2
- * ESP-IDF 5.5, ESP-Zigbee SDK 1.x (legacy API).
- * USB console: ESP_LOGI. UART1: newline-delimited JSON to LTE host.
- * Prototype: device announce and unsolicited ZCL reports only.
+/* ESP32-H2 coordinator v3, ESP-IDF 5.5 + ESP-Zigbee-SDK 1.x.
+ * Device interview, Basic attributes, temperature/humidity/battery reads.
+ * Prototype; compile and validate in your existing GitHub Actions build.
  */
 #include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
-#include <inttypes.h>
+#include <limits.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_err.h"
@@ -19,203 +19,238 @@
 #include "zdo/esp_zigbee_zdo_command.h"
 #include "ha/esp_zigbee_ha_standard.h"
 
+#define COORD_EP 1
 #define MAX_CHILDREN 20
-#define COORD_ENDPOINT 1
-#define CHANNEL_MASK (1UL << 15)
 #define UART_PORT UART_NUM_1
-#define UART_TX_GPIO 5 /* Verify on your particular Super Mini PCB */
-#define UART_RX_GPIO 4 /* Verify on your particular Super Mini PCB */
-#define UART_BAUD 115200
+#define UART_TX_GPIO 5 /* Verify PCB pinout */
+#define UART_RX_GPIO 4 /* Verify PCB pinout */
+#define ZB_CHANNEL_MASK (1UL << 15)
+#define MAX_DEVICES 12
+#define MAX_ENDPOINTS 16
+#define ESP_ZB_ZC_CONFIG() { .esp_zb_role=ESP_ZB_DEVICE_TYPE_COORDINATOR, .install_code_policy=false, .nwk_cfg.zczr_cfg={.max_children=MAX_CHILDREN} }
+#define ESP_ZB_DEFAULT_RADIO_CONFIG() { .radio_mode=ZB_RADIO_MODE_NATIVE }
+#define ESP_ZB_DEFAULT_HOST_CONFIG() { .host_connection_mode=ZB_HOST_CONNECTION_MODE_NONE }
 
-#define ESP_ZB_ZC_CONFIG() { \
-    .esp_zb_role = ESP_ZB_DEVICE_TYPE_COORDINATOR, \
-    .install_code_policy = false, \
-    .nwk_cfg.zczr_cfg = { .max_children = MAX_CHILDREN }, \
-}
-#define ESP_ZB_DEFAULT_RADIO_CONFIG() { .radio_mode = ZB_RADIO_MODE_NATIVE }
-#define ESP_ZB_DEFAULT_HOST_CONFIG() { .host_connection_mode = ZB_HOST_CONNECTION_MODE_NONE }
+static const char *TAG = "H2_ZB_V3";
+typedef struct {
+    bool used;
+    uint16_t nwk;
+    esp_zb_ieee_addr_t ieee;
+    uint8_t ep;
+    bool has_temp, has_hum, has_battery;
+} device_t;
+static device_t devices[MAX_DEVICES];
+static bool network_ready;
 
-static const char *TAG = "H2_ZB_GATEWAY";
-
-static void uart_json(const char *s)
-{
-    uart_write_bytes(UART_PORT, s, strlen(s));
+static void emit(const char *line) {
+    uart_write_bytes(UART_PORT, line, strlen(line));
     uart_write_bytes(UART_PORT, "\n", 1);
 }
-
-static void network_info(const char *reason)
-{
-    esp_zb_ieee_addr_t ext_pan;
-    esp_zb_get_extended_pan_id(ext_pan);
-    uint16_t pan = esp_zb_get_pan_id();
-    uint16_t short_addr = esp_zb_get_short_address();
-    uint8_t channel = esp_zb_get_current_channel();
-    ESP_LOGI(TAG, "%s: channel=%u PAN=0x%04X short=0x%04X extPAN=%02X:%02X:%02X:%02X:%02X:%02X:%02X:%02X",
-             reason, channel, pan, short_addr,
-             ext_pan[7], ext_pan[6], ext_pan[5], ext_pan[4],
-             ext_pan[3], ext_pan[2], ext_pan[1], ext_pan[0]);
-    char json[192];
-    snprintf(json, sizeof(json),
-             "{\"event\":\"network\",\"channel\":%u,\"pan_id\":\"%04X\",\"short_addr\":\"%04X\"}",
-             channel, pan, short_addr);
-    uart_json(json);
+static void ieee_text(const uint8_t *ieee, char *out, size_t n) {
+    snprintf(out,n,"%02X:%02X:%02X:%02X:%02X:%02X:%02X:%02X",
+             ieee[7],ieee[6],ieee[5],ieee[4],ieee[3],ieee[2],ieee[1],ieee[0]);
+}
+static device_t *find_device(uint16_t nwk) {
+    for (int i=0;i<MAX_DEVICES;i++) if (devices[i].used && devices[i].nwk==nwk) return &devices[i];
+    return NULL;
+}
+static device_t *upsert_device(uint16_t nwk, const uint8_t *ieee) {
+    device_t *d=find_device(nwk);
+    if (!d) for(int i=0;i<MAX_DEVICES;i++) if(!devices[i].used) { d=&devices[i]; memset(d,0,sizeof(*d)); d->used=true; break; }
+    if (d) { d->nwk=nwk; memcpy(d->ieee,ieee,sizeof(d->ieee)); }
+    return d;
 }
 
-static void commissioning(uint8_t mode)
-{
-    esp_err_t err = esp_zb_bdb_start_top_level_commissioning(mode);
-    if (err != ESP_OK) ESP_LOGE(TAG, "Commissioning mode 0x%02X failed to start: %s", mode, esp_err_to_name(err));
+static void read_attribute(device_t *d, uint8_t ep, uint16_t cluster, uint16_t attr) {
+    esp_zb_zcl_read_attr_cmd_t req={0};
+    req.address_mode=ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    req.zcl_basic_cmd.src_endpoint=COORD_EP;
+    req.zcl_basic_cmd.dst_endpoint=ep;
+    req.zcl_basic_cmd.dst_addr_u.addr_short=d->nwk;
+    req.clusterID=cluster;
+    req.attr_number=1;
+    req.attr_field=&attr;
+    esp_err_t err=esp_zb_zcl_read_attr_cmd_req(&req);
+    ESP_LOGI(TAG,"Read NWK=0x%04X EP=%u cluster=0x%04X attr=0x%04X result=%s",
+             d->nwk,ep,cluster,attr,esp_err_to_name(err));
+}
+static void read_sensor(device_t *d) {
+    if (!d || !d->ep) return;
+    read_attribute(d,d->ep,0x0000,0x0004); /* manufacturer */
+    read_attribute(d,d->ep,0x0000,0x0005); /* model */
+    if(d->has_temp) read_attribute(d,d->ep,0x0402,0x0000);
+    if(d->has_hum) read_attribute(d,d->ep,0x0405,0x0000);
+    if(d->has_battery) read_attribute(d,d->ep,0x0001,0x0021);
 }
 
-static void report_attr(const esp_zb_zcl_report_attr_message_t *m)
-{
-    if (!m || m->status != ESP_ZB_ZCL_STATUS_SUCCESS || !m->attribute.data.value) return;
-    uint16_t cluster = m->cluster;
-    uint16_t attr = m->attribute.id;
-    char json[200];
-    /* Standard Zigbee ZCL measurement units. Source identification is a v3 task. */
-    if (cluster == 0x0402 && attr == 0 && m->attribute.data.size >= 2) {
-        int16_t raw;
-        memcpy(&raw, m->attribute.data.value, 2);
-        if (raw == INT16_MIN) return;
-        ESP_LOGI(TAG, "Temperature report: %.2f C (source not yet tracked)", raw / 100.0);
-        snprintf(json, sizeof(json), "{\"event\":\"temperature\",\"celsius\":%.2f}", raw / 100.0);
-    } else if (cluster == 0x0405 && attr == 0 && m->attribute.data.size >= 2) {
-        uint16_t raw;
-        memcpy(&raw, m->attribute.data.value, 2);
-        if (raw == UINT16_MAX) return;
-        ESP_LOGI(TAG, "Humidity report: %.2f %% (source not yet tracked)", raw / 100.0);
-        snprintf(json, sizeof(json), "{\"event\":\"humidity\",\"percent\":%.2f}", raw / 100.0);
-    } else if (cluster == 0x0001 && attr == 0x0021 && m->attribute.data.size >= 1) {
-        uint8_t raw = *(uint8_t *)m->attribute.data.value;
-        if (raw == 0xff) return;
-        snprintf(json, sizeof(json), "{\"event\":\"battery\",\"percent\":%.1f}", raw / 2.0);
-    } else {
-        ESP_LOGI(TAG, "ZCL report: cluster=0x%04X attr=0x%04X type=%u size=%u",
-                 cluster, attr, m->attribute.data.type, m->attribute.data.size);
-        return;
+/* Context belongs to each ZDO request; SDK correlates callbacks with it. */
+typedef struct { uint16_t nwk; uint8_t ep; } interview_ctx_t;
+static void simple_cb(esp_zb_zdp_status_t status, esp_zb_af_simple_desc_1_1_t *desc, void *user_ctx) {
+    interview_ctx_t *ctx=user_ctx;
+    if(!ctx) return;
+    device_t *d=find_device(ctx->nwk);
+    if(status==ESP_ZB_ZDP_STATUS_SUCCESS && desc && d) {
+        ESP_LOGI(TAG,"Descriptor NWK=0x%04X EP=%u profile=0x%04X device=0x%04X in=%u out=%u",
+                 d->nwk,desc->endpoint,desc->app_profile_id,desc->app_device_id,
+                 desc->app_input_cluster_count,desc->app_output_cluster_count);
+        for(unsigned i=0;i<desc->app_input_cluster_count;i++) {
+            uint16_t c=desc->app_cluster_list[i];
+            ESP_LOGI(TAG,"  server cluster 0x%04X",c);
+            if(c==0x0402) d->has_temp=true;
+            if(c==0x0405) d->has_hum=true;
+            if(c==0x0001) d->has_battery=true;
+        }
+        d->ep=desc->endpoint;
+        char msg[192];
+        snprintf(msg,sizeof(msg),"{\"event\":\"descriptor\",\"nwk\":\"%04X\",\"ep\":%u,\"temperature\":%s,\"humidity\":%s,\"battery\":%s}",
+                 d->nwk,d->ep,d->has_temp?"true":"false",d->has_hum?"true":"false",d->has_battery?"true":"false");
+        emit(msg);
+        read_sensor(d);
+    } else ESP_LOGW(TAG,"Simple descriptor failed NWK=0x%04X EP=%u status=%d",ctx->nwk,ctx->ep,status);
+    free(ctx);
+}
+static void active_cb(esp_zb_zdp_status_t status, uint8_t ep_count, uint8_t *eps, void *user_ctx) {
+    interview_ctx_t *ctx=user_ctx;
+    if(!ctx) return;
+    ESP_LOGI(TAG,"Active endpoints NWK=0x%04X status=%d count=%u",ctx->nwk,status,ep_count);
+    if(status==ESP_ZB_ZDP_STATUS_SUCCESS && eps) {
+        for(unsigned i=0;i<ep_count && i<MAX_ENDPOINTS;i++) {
+            ESP_LOGI(TAG,"Endpoint %u",eps[i]);
+            interview_ctx_t *next=calloc(1,sizeof(*next));
+            if(!next) continue;
+            next->nwk=ctx->nwk; next->ep=eps[i];
+            esp_zb_zdo_simple_desc_req_param_t req={0};
+            req.addr_of_interest=ctx->nwk;
+            req.endpoint=eps[i];
+            esp_err_t err=esp_zb_zdo_simple_desc_req(&req,simple_cb,next);
+            if(err!=ESP_OK) { ESP_LOGW(TAG,"Simple descriptor request failed: %s",esp_err_to_name(err)); free(next); }
+        }
     }
-    uart_json(json);
+    free(ctx);
+}
+static void start_interview(uint16_t nwk) {
+    interview_ctx_t *ctx=calloc(1,sizeof(*ctx));
+    if(!ctx) return;
+    ctx->nwk=nwk;
+    esp_zb_zdo_active_ep_req_param_t req={0};
+    req.addr_of_interest=nwk;
+    esp_err_t err=esp_zb_zdo_active_ep_req(&req,active_cb,ctx);
+    if(err!=ESP_OK) { ESP_LOGW(TAG,"Active EP request failed: %s",esp_err_to_name(err)); free(ctx); }
 }
 
-static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t id, const void *message)
-{
-    if (id == ESP_ZB_CORE_REPORT_ATTR_CB_ID) report_attr((const esp_zb_zcl_report_attr_message_t *)message);
+static void print_zcl(uint16_t cluster,uint16_t attr,const void *value,uint16_t size) {
+    if(!value) return;
+    char msg[192];
+    if(cluster==0x0402 && attr==0 && size>=2) {
+        int16_t raw; memcpy(&raw,value,2); if(raw==INT16_MIN) return;
+        ESP_LOGI(TAG,"Temperature: %.2f C",raw/100.0);
+        snprintf(msg,sizeof(msg),"{\"event\":\"temperature\",\"value\":%.2f}",raw/100.0);
+    } else if(cluster==0x0405 && attr==0 && size>=2) {
+        uint16_t raw; memcpy(&raw,value,2); if(raw==UINT16_MAX) return;
+        ESP_LOGI(TAG,"Humidity: %.2f %% (standard ZCL scaling)",raw/100.0);
+        snprintf(msg,sizeof(msg),"{\"event\":\"humidity\",\"value\":%.2f}",raw/100.0);
+    } else if(cluster==0x0001 && attr==0x0021 && size>=1) {
+        uint8_t raw=*(const uint8_t *)value; if(raw==0xff) return;
+        ESP_LOGI(TAG,"Battery: %.1f %%",raw/2.0);
+        snprintf(msg,sizeof(msg),"{\"event\":\"battery\",\"value\":%.1f}",raw/2.0);
+    } else if(cluster==0x0000 && (attr==4 || attr==5) && size>=1) {
+        /* Zigbee ZCL string: first byte is length. */
+        const uint8_t *p=value;
+        unsigned len=p[0];
+        if(len==0xff || len+1>size || len>64) return;
+        char text[65]; memcpy(text,p+1,len); text[len]=0;
+        ESP_LOGI(TAG,"Basic %s: %s",attr==4?"manufacturer":"model",text);
+        return;
+    } else return;
+    emit(msg);
+}
+static esp_err_t action_handler(esp_zb_core_action_callback_id_t id,const void *message) {
+    if(id==ESP_ZB_CORE_REPORT_ATTR_CB_ID) {
+        const esp_zb_zcl_report_attr_message_t *m=message;
+        if(m && m->status==ESP_ZB_ZCL_STATUS_SUCCESS)
+            print_zcl(m->cluster,m->attribute.id,m->attribute.data.value,m->attribute.data.size);
+    } else if(id==ESP_ZB_CORE_CMD_READ_ATTR_RESP_CB_ID) {
+        const esp_zb_zcl_cmd_read_attr_resp_message_t *m=message;
+        if(m && m->info.status==ESP_ZB_ZCL_STATUS_SUCCESS) {
+            for(esp_zb_zcl_read_attr_resp_variable_t *v=m->variables;v;v=v->next) {
+                if(v->status==ESP_ZB_ZCL_STATUS_SUCCESS)
+                    print_zcl(m->info.cluster,v->attribute.id,v->attribute.data.value,v->attribute.data.size);
+            }
+        }
+    }
     return ESP_OK;
 }
-
-void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal)
-{
-    if (!signal || !signal->p_app_signal) return;
-    uint32_t *raw_signal = signal->p_app_signal;
-    esp_zb_app_signal_type_t type = *raw_signal;
-    esp_err_t status = signal->esp_err_status;
-    ESP_LOGI(TAG, "Zigbee signal: %s (%u), status=%s",
-             esp_zb_zdo_signal_to_string(type), (unsigned)type, esp_err_to_name(status));
-
-    switch (type) {
+static void commission(uint8_t mode) {
+    esp_err_t err=esp_zb_bdb_start_top_level_commissioning(mode);
+    if(err!=ESP_OK) ESP_LOGE(TAG,"Commissioning mode %u: %s",mode,esp_err_to_name(err));
+}
+void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal) {
+    if(!signal || !signal->p_app_signal) return;
+    uint32_t *raw=signal->p_app_signal;
+    esp_zb_app_signal_type_t type=*raw;
+    esp_err_t status=signal->esp_err_status;
+    ESP_LOGI(TAG,"Signal: %s (%u), %s",esp_zb_zdo_signal_to_string(type),(unsigned)type,esp_err_to_name(status));
+    switch(type) {
     case ESP_ZB_ZDO_SIGNAL_SKIP_STARTUP:
-        if (status == ESP_OK) commissioning(ESP_ZB_BDB_MODE_INITIALIZATION);
+        if(status==ESP_OK) commission(ESP_ZB_BDB_MODE_INITIALIZATION);
         break;
     case ESP_ZB_BDB_SIGNAL_DEVICE_FIRST_START:
     case ESP_ZB_BDB_SIGNAL_DEVICE_REBOOT:
-        if (status != ESP_OK) {
-            ESP_LOGE(TAG, "Zigbee initialization failed");
-            break;
-        }
-        if (esp_zb_bdb_is_factory_new()) {
-            ESP_LOGI(TAG, "Factory-new coordinator: forming Zigbee network on channel 15");
-            commissioning(ESP_ZB_BDB_MODE_NETWORK_FORMATION);
-        } else {
-            ESP_LOGI(TAG, "Existing Zigbee network restored; not forming a new network");
-            network_info("Restored network");
-            /* Prototype test mode: reopen joining after every reboot.
-             * Disable this behavior before unattended deployment. */
-            commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
+        if(status!=ESP_OK) break;
+        if(esp_zb_bdb_is_factory_new()) commission(ESP_ZB_BDB_MODE_NETWORK_FORMATION);
+        else {
+            network_ready=true;
+            ESP_LOGI(TAG,"Restored network: channel=%u PAN=0x%04X",esp_zb_get_current_channel(),esp_zb_get_pan_id());
+            commission(ESP_ZB_BDB_MODE_NETWORK_STEERING); /* test pairing window */
         }
         break;
     case ESP_ZB_BDB_SIGNAL_FORMATION:
-        if (status == ESP_OK) {
-            ESP_LOGI(TAG, "Network formation succeeded");
-            network_info("Formed network");
-            commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
-        } else {
-            ESP_LOGE(TAG, "Network formation failed: %s", esp_err_to_name(status));
+        if(status==ESP_OK) {
+            network_ready=true;
+            ESP_LOGI(TAG,"Formed network: channel=%u PAN=0x%04X",esp_zb_get_current_channel(),esp_zb_get_pan_id());
+            commission(ESP_ZB_BDB_MODE_NETWORK_STEERING);
         }
         break;
     case ESP_ZB_BDB_SIGNAL_STEERING:
-        if (status == ESP_OK) {
-            ESP_LOGI(TAG, "Network steering completed; joining was opened for the stack-defined interval");
-            network_info("Steering");
-            uart_json("{\"event\":\"steering_complete\"}");
-        } else {
-            ESP_LOGW(TAG, "Network steering failed: %s", esp_err_to_name(status));
-        }
+        ESP_LOGI(TAG,"Steering status: %s",esp_err_to_name(status));
         break;
     case ESP_ZB_ZDO_SIGNAL_DEVICE_ANNCE: {
-        esp_zb_zdo_signal_device_annce_params_t *device =
-            (esp_zb_zdo_signal_device_annce_params_t *)esp_zb_app_signal_get_params(raw_signal);
-        if (!device) break;
-        ESP_LOGI(TAG, "Device announced/rejoined: NWK=0x%04X IEEE=%02X:%02X:%02X:%02X:%02X:%02X:%02X:%02X",
-                 device->device_short_addr,
-                 device->ieee_addr[7], device->ieee_addr[6], device->ieee_addr[5], device->ieee_addr[4],
-                 device->ieee_addr[3], device->ieee_addr[2], device->ieee_addr[1], device->ieee_addr[0]);
-        char json[200];
-        snprintf(json, sizeof(json),
-                 "{\"event\":\"device_announce\",\"nwk\":\"%04X\",\"ieee\":\"%02X%02X%02X%02X%02X%02X%02X%02X\"}",
-                 device->device_short_addr,
-                 device->ieee_addr[7], device->ieee_addr[6], device->ieee_addr[5], device->ieee_addr[4],
-                 device->ieee_addr[3], device->ieee_addr[2], device->ieee_addr[1], device->ieee_addr[0]);
-        uart_json(json);
+        esp_zb_zdo_signal_device_annce_params_t *a=(esp_zb_zdo_signal_device_annce_params_t *)esp_zb_app_signal_get_params(raw);
+        if(!a) break;
+        char ieee[32],msg[192]; ieee_text(a->ieee_addr,ieee,sizeof(ieee));
+        ESP_LOGI(TAG,"Device joined/rejoined: NWK=0x%04X IEEE=%s",a->device_short_addr,ieee);
+        snprintf(msg,sizeof(msg),"{\"event\":\"join\",\"nwk\":\"%04X\",\"ieee\":\"%s\"}",a->device_short_addr,ieee);
+        emit(msg);
+        if(upsert_device(a->device_short_addr,a->ieee_addr)) start_interview(a->device_short_addr);
+        else ESP_LOGW(TAG,"Device table full");
         break;
     }
-    default:
-        break;
+    default: break;
     }
 }
-
-static void zigbee_task(void *arg)
-{
-    esp_zb_platform_config_t platform = {
-        .radio_config = ESP_ZB_DEFAULT_RADIO_CONFIG(),
-        .host_config = ESP_ZB_DEFAULT_HOST_CONFIG(),
-    };
+static void zigbee_task(void *arg) {
+    esp_zb_platform_config_t platform={.radio_config=ESP_ZB_DEFAULT_RADIO_CONFIG(),.host_config=ESP_ZB_DEFAULT_HOST_CONFIG()};
     ESP_ERROR_CHECK(esp_zb_platform_config(&platform));
-    esp_zb_cfg_t cfg = ESP_ZB_ZC_CONFIG();
+    esp_zb_cfg_t cfg=ESP_ZB_ZC_CONFIG();
     esp_zb_init(&cfg);
-    esp_zb_set_primary_network_channel_set(CHANNEL_MASK);
-    esp_zb_on_off_light_cfg_t endpoint_cfg = ESP_ZB_DEFAULT_ON_OFF_LIGHT_CONFIG();
-    esp_zb_ep_list_t *endpoints = esp_zb_on_off_light_ep_create(COORD_ENDPOINT, &endpoint_cfg);
-    esp_zb_device_register(endpoints);
-    esp_zb_core_action_handler_register(zb_action_handler);
-    ESP_LOGI(TAG, "Starting coordinator Zigbee stack");
+    esp_zb_set_primary_network_channel_set(ZB_CHANNEL_MASK);
+    esp_zb_on_off_light_cfg_t endpoint_cfg=ESP_ZB_DEFAULT_ON_OFF_LIGHT_CONFIG();
+    esp_zb_ep_list_t *eps=esp_zb_on_off_light_ep_create(COORD_EP,&endpoint_cfg);
+    esp_zb_device_register(eps);
+    esp_zb_core_action_handler_register(action_handler);
     ESP_ERROR_CHECK(esp_zb_start(false));
     esp_zb_stack_main_loop();
 }
-
-void app_main(void)
-{
-    esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        err = nvs_flash_init();
-    }
+void app_main(void) {
+    esp_err_t err=nvs_flash_init();
+    if(err==ESP_ERR_NVS_NO_FREE_PAGES || err==ESP_ERR_NVS_NEW_VERSION_FOUND) { ESP_ERROR_CHECK(nvs_flash_erase()); err=nvs_flash_init(); }
     ESP_ERROR_CHECK(err);
-    uart_config_t config = {
-        .baud_rate = UART_BAUD,
-        .data_bits = UART_DATA_8_BITS,
-        .parity = UART_PARITY_DISABLE,
-        .stop_bits = UART_STOP_BITS_1,
-        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
-        .source_clk = UART_SCLK_DEFAULT,
-    };
-    ESP_ERROR_CHECK(uart_driver_install(UART_PORT, 2048, 2048, 0, NULL, 0));
-    ESP_ERROR_CHECK(uart_param_config(UART_PORT, &config));
-    ESP_ERROR_CHECK(uart_set_pin(UART_PORT, UART_TX_GPIO, UART_RX_GPIO,
-                                UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
-    ESP_LOGI(TAG, "ESP32-H2 Zigbee coordinator v2 booting");
-    uart_json("{\"event\":\"boot\",\"version\":2}");
-    if (xTaskCreate(zigbee_task, "zigbee", 8192, NULL, 5, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "Could not create Zigbee task");
-    }
+    uart_config_t cfg={.baud_rate=115200,.data_bits=UART_DATA_8_BITS,.parity=UART_PARITY_DISABLE,
+        .stop_bits=UART_STOP_BITS_1,.flow_ctrl=UART_HW_FLOWCTRL_DISABLE,.source_clk=UART_SCLK_DEFAULT};
+    ESP_ERROR_CHECK(uart_driver_install(UART_PORT,2048,2048,0,NULL,0));
+    ESP_ERROR_CHECK(uart_param_config(UART_PORT,&cfg));
+    ESP_ERROR_CHECK(uart_set_pin(UART_PORT,UART_TX_GPIO,UART_RX_GPIO,UART_PIN_NO_CHANGE,UART_PIN_NO_CHANGE));
+    ESP_LOGI(TAG,"Zigbee coordinator v3 starting");
+    emit("{\"event\":\"boot\",\"version\":3}");
+    xTaskCreate(zigbee_task,"zigbee",8192,NULL,5,NULL);
 }
