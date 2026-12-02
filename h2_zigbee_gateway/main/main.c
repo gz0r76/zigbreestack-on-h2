@@ -14,7 +14,7 @@
 #include "esp_zigbee_core.h"
 #include "platform/esp_zigbee_platform.h"
 #include "ha/esp_zigbee_ha_standard.h"
-
+#include "zdo/esp_zigbee_zdo_command.h"
 
 /* Zigbee Coordinator configuration */
 
@@ -121,9 +121,14 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal) {
             if (status == ESP_OK) emit_line("{\"event\":\"joining_opened\"}");
             else ESP_LOGW(TAG, "Steering status: %s", esp_err_to_name(status));
             break;
-        default:
-            ESP_LOGI(TAG, "Zigbee signal %d status %s", type, esp_err_to_name(status));
-            break;
+       default:
+            ESP_LOGI(TAG,
+             "Zigbee signal: %s (%d), status: %s",
+             esp_zb_zdo_signal_to_string(type),
+             type,
+             esp_err_to_name(status));
+    break;
+
     }
 }
 
