@@ -31,11 +31,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p firmware
-          cp build/bootloader/bootloader.bin firmware/
-          cp build/partition_table/partition-table.bin firmware/
-          cp build/h2_zigbee_gateway.bin firmware/
-          cp build/flasher_args.json firmware/
-          cp build/flash_args firmware/
+          cp h2_zigbee_gateway/build/bootloader/bootloader.bin firmware/
+          cp h2_zigbee_gateway/build/partition_table/partition-table.bin firmware/
+          cp h2_zigbee_gateway/build/h2_zigbee_gateway.bin firmware/
+          cp h2_zigbee_gateway/build/flasher_args.json firmware/
+          cp h2_zigbee_gateway/build/flash_args firmware/
           cat > firmware/FLASHING.txt <<'TXT'
           Install esptool, then flash from the repository root using the
           addresses listed in build/flash_args or build/flasher_args.json.
