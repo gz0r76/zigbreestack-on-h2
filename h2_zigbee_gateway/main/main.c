@@ -1,4 +1,4 @@
-/* ESP32-H2 Zigbee-to-UART gateway v4.2 (ESP-IDF 5.5, ESP-Zigbee-SDK 1.x).
+/* ESP32-H2 Zigbee-to-UART gateway v4.3 (ESP-IDF 5.5, ESP-Zigbee-SDK 1.x).
  * Build-tested: NO. Verify GitHub Actions before flashing.
  * Coordinator, joining, interview, paced reads, bind + configure reporting,
  * TS0201 _TZ3000_yupc0pb7 humidity quirk, IEEE-tagged JSON.
@@ -35,7 +35,7 @@
 #define ESP_ZB_DEFAULT_RADIO_CONFIG() { .radio_mode=ZB_RADIO_MODE_NATIVE }
 #define ESP_ZB_DEFAULT_HOST_CONFIG() { .host_connection_mode=ZB_HOST_CONNECTION_MODE_NONE }
 
-static const char *TAG="H2_ZB_V42";
+static const char *TAG="H2_ZB_V43";
 static const uint8_t test_ieee[8]={0xE6,0xB2,0x07,0x0B,0xA8,0x38,0xC1,0xA4};
 typedef struct {
     bool used;
@@ -49,6 +49,10 @@ typedef struct {
     uint8_t bind_step;
     bool reading;
     bool binding;
+    bool bound[3];
+    uint8_t bind_retries[3];
+    bool humidity_pending;
+    uint16_t humidity_raw;
 } device_t;
 static device_t devices[MAX_DEVICES];
 
@@ -179,12 +183,21 @@ static void bind_cb(esp_zb_zdp_status_t status,void *ctx) {
     uint16_t cluster=bind_cluster(d,d->bind_step);
     ESP_LOGI(TAG,"Bind response NWK=0x%04X cluster=0x%04X status=%u",d->nwk,cluster,(unsigned)status);
     if(status==ESP_ZB_ZDP_STATUS_SUCCESS && cluster) {
+        d->bound[d->bind_step]=true;
         /* Configure reporting after bind response, not simultaneously with next bind. */
         esp_zb_scheduler_alarm(config_tick,(uint8_t)(d-devices),BIND_GAP_MS);
     } else {
-        ESP_LOGW(TAG,"Bind failed; cluster 0x%04X will not be configured",cluster);
-        d->bind_step++;
-        esp_zb_scheduler_alarm(bind_next,(uint8_t)(d-devices),BIND_GAP_MS);
+        /* A sleepy device can miss binding requests. Retry humidity at most
+         * twice, with a longer gap; do not disturb a successful temperature bind. */
+        if(d->bind_step==1 && d->bind_retries[1]<2) {
+            d->bind_retries[1]++;
+            ESP_LOGW(TAG,"Humidity bind failed; retry %u/2 in 60s",d->bind_retries[1]);
+            esp_zb_scheduler_alarm(bind_next,(uint8_t)(d-devices),60000);
+        } else {
+            ESP_LOGW(TAG,"Bind failed cluster=0x%04X; will retry on next device announce",cluster);
+            d->bind_step++;
+            esp_zb_scheduler_alarm(bind_next,(uint8_t)(d-devices),BIND_GAP_MS);
+        }
     }
 }
 static void config_tick(uint8_t index) {
@@ -200,7 +213,7 @@ static void bind_next(uint8_t index) {
     if(index>=MAX_DEVICES) return;
     device_t *d=&devices[index];
     if(!d->used || !d->ep || !d->binding) return;
-    while(d->bind_step<3 && !bind_cluster(d,d->bind_step)) d->bind_step++;
+    while(d->bind_step<3 && (!bind_cluster(d,d->bind_step) || d->bound[d->bind_step])) d->bind_step++;
     if(d->bind_step>=3) { d->binding=false; ESP_LOGI(TAG,"Binding sequence finished NWK=0x%04X",d->nwk); return; }
     uint16_t cluster=bind_cluster(d,d->bind_step);
     esp_zb_zdo_bind_req_param_t req={0};
@@ -217,6 +230,7 @@ static void bind_next(uint8_t index) {
 static void start_binding(device_t *d) {
     if(!d || !d->ep || d->binding) return;
     d->binding=true; d->bind_step=0;
+    d->bind_retries[1]=0;
     esp_zb_scheduler_alarm(bind_next,(uint8_t)(d-devices),BIND_GAP_MS);
 }
 
@@ -237,7 +251,12 @@ static void simple_cb(esp_zb_zdp_status_t status,esp_zb_af_simple_desc_1_1_t *de
         }
         if(temp || hum) {
             d->ep=desc->endpoint; d->temp=temp; d->hum=hum; d->batt=batt;
-            start_reads(d); /* Do not overlap ZCL reads with ZDO binds */
+            if(!d->manufacturer_known || !d->model_known) {
+                start_reads(d); /* Identify before publishing humidity */
+            } else {
+                /* On rejoin, retry only bindings not already successful. */
+                start_binding(d);
+            }
         }
     } else ESP_LOGW(TAG,"Descriptor failed NWK=0x%04X EP=%u status=%u",ctx->nwk,ctx->ep,(unsigned)status);
     free(ctx);
@@ -284,13 +303,27 @@ static void handle_value(device_t *d,uint16_t cluster,uint16_t attr,const void *
         d->quirk_humidity_x10=d->manufacturer_known && d->model_known &&
             !strcmp(d->manufacturer,"_TZ3000_yupc0pb7") && !strcmp(d->model,"TS0201");
         ESP_LOGI(TAG,"Device 0x%04X %s=%s quirk_humidity_x10=%u",d->nwk,attr==4?"manufacturer":"model",dst,d->quirk_humidity_x10);
-        if(d->manufacturer_known && d->model_known) publish_identity(d);
+        if(d->manufacturer_known && d->model_known) {
+            publish_identity(d);
+            if(d->humidity_pending) {
+                d->humidity_pending=false;
+                double humidity=d->humidity_raw/100.0;
+                if(d->quirk_humidity_x10) humidity*=10.0;
+                ESP_LOGI(TAG,"Deferred humidity NWK=0x%04X %.2f %%",d->nwk,humidity);
+                publish_number(d,"humidity_pct",humidity);
+            }
+        }
     } else if(cluster==0x0402 && attr==0 && size>=2) {
         int16_t raw; memcpy(&raw,value,2); if(raw==INT16_MIN) return;
         ESP_LOGI(TAG,"Temperature NWK=0x%04X %.2f C",d->nwk,raw/100.0);
         publish_number(d,"temperature_c",raw/100.0);
     } else if(cluster==0x0405 && attr==0 && size>=2) {
         uint16_t raw; memcpy(&raw,value,2); if(raw==UINT16_MAX) return;
+        if(!d->manufacturer_known || !d->model_known) {
+            d->humidity_pending=true; d->humidity_raw=raw;
+            ESP_LOGI(TAG,"Humidity raw=%u buffered until manufacturer/model known",raw);
+            return;
+        }
         double humidity=raw/100.0;
         if(d->quirk_humidity_x10) humidity*=10.0;
         ESP_LOGI(TAG,"Humidity NWK=0x%04X %.2f %% (raw=%u quirk=%u)",d->nwk,humidity,raw,d->quirk_humidity_x10);
@@ -362,7 +395,13 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal) {
         ESP_LOGI(TAG,"Device joined/rejoined NWK=0x%04X IEEE=%s",a->device_short_addr,id);
         snprintf(line,sizeof(line),"{\"event\":\"join\",\"ieee\":\"%s\",\"nwk\":\"%04X\"}",id,a->device_short_addr);
         uart_line(line);
-        if(remember(a->device_short_addr,a->ieee_addr)) interview(a->device_short_addr);
+        device_t *d=remember(a->device_short_addr,a->ieee_addr);
+        if(d) {
+            if(d->ep && (d->bound[0] || d->bound[1] || d->bound[2])) {
+                ESP_LOGI(TAG,"Known device awake; retry missing binds (temperature preserved)");
+                start_binding(d);
+            } else interview(a->device_short_addr);
+        }
         break;
     }
     default: break;
@@ -391,7 +430,7 @@ void app_main(void) {
     ESP_ERROR_CHECK(uart_driver_install(UART_PORT,2048,2048,0,NULL,0));
     ESP_ERROR_CHECK(uart_param_config(UART_PORT,&uart));
     ESP_ERROR_CHECK(uart_set_pin(UART_PORT,UART_TX_GPIO,UART_RX_GPIO,UART_PIN_NO_CHANGE,UART_PIN_NO_CHANGE));
-    ESP_LOGI(TAG,"Zigbee coordinator v4.2 starting");
+    ESP_LOGI(TAG,"Zigbee coordinator v4.3 starting");
     uart_line("{\"event\":\"boot\",\"version\":4}");
     if(xTaskCreate(zigbee_task,"zigbee",8192,NULL,5,NULL)!=pdPASS) ESP_LOGE(TAG,"Zigbee task creation failed");
 }
