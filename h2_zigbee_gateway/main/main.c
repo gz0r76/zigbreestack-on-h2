@@ -1,4 +1,4 @@
-/* ESP32-H2 Zigbee-to-UART gateway v4.3 (ESP-IDF 5.5, ESP-Zigbee-SDK 1.x).
+/* ESP32-H2 Zigbee-to-UART gateway v4.5 (ESP-IDF 5.5, ESP-Zigbee-SDK 1.x).
  * Build-tested: NO. Verify GitHub Actions before flashing.
  * Coordinator, joining, interview, paced reads, bind + configure reporting,
  * TS0201 _TZ3000_yupc0pb7 humidity quirk, IEEE-tagged JSON.
@@ -14,6 +14,7 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
+#include "nvs.h"
 #include "driver/uart.h"
 #include "esp_zigbee_core.h"
 #include "platform/esp_zigbee_platform.h"
@@ -29,13 +30,13 @@
 #define MAX_DEVICES 12
 #define TEST_NWK 0xCA6C /* Last observed; will be replaced on device announce */
 #define READ_STEP_MS 2500
-#define BIND_GAP_MS 3000
+#define BIND_GAP_MS 1000
 #define START_DELAY_MS 5000
 #define ESP_ZB_ZC_CONFIG() { .esp_zb_role=ESP_ZB_DEVICE_TYPE_COORDINATOR, .install_code_policy=false, .nwk_cfg.zczr_cfg={.max_children=MAX_CHILDREN} }
 #define ESP_ZB_DEFAULT_RADIO_CONFIG() { .radio_mode=ZB_RADIO_MODE_NATIVE }
 #define ESP_ZB_DEFAULT_HOST_CONFIG() { .host_connection_mode=ZB_HOST_CONNECTION_MODE_NONE }
 
-static const char *TAG="H2_ZB_V43";
+static const char *TAG="H2_ZB_V45";
 static const uint8_t test_ieee[8]={0xE6,0xB2,0x07,0x0B,0xA8,0x38,0xC1,0xA4};
 typedef struct {
     bool used;
@@ -50,6 +51,8 @@ typedef struct {
     bool reading;
     bool binding;
     bool bound[3];
+    bool reporting[3];
+    bool config_only;
     uint8_t bind_retries[3];
     bool humidity_pending;
     uint16_t humidity_raw;
@@ -68,12 +71,72 @@ static device_t *by_ieee(const uint8_t *ieee) {
     for(int i=0;i<MAX_DEVICES;i++) if(devices[i].used && !memcmp(devices[i].ieee,ieee,8)) return &devices[i];
     return NULL;
 }
+/* NVS keys use the IEEE address, never the changeable NWK address.
+ * A successful bind is not proof that Configure Reporting succeeded.
+ * Saved flags are an optimization; device state can be lost on factory reset. */
+static void nvs_key(const uint8_t *ieee,char key[16]) {
+    /* NVS keys allow at most 15 characters. Use 64-bit FNV-1a digest. */
+    uint64_t hash=UINT64_C(14695981039346656037);
+    for(int i=0;i<8;i++) { hash ^= ieee[i]; hash *= UINT64_C(1099511628211); }
+    snprintf(key,16,"%015llx",(unsigned long long)(hash & UINT64_C(0x0FFFFFFFFFFFFFFF)));
+}
+static void load_binding_state(device_t *d) {
+    nvs_handle_t h;
+    char key[16]; nvs_key(d->ieee,key);
+    if(nvs_open("zb_bind",NVS_READONLY,&h)!=ESP_OK) return;
+    uint8_t flags=0;
+    if(nvs_get_u8(h,key,&flags)==ESP_OK) {
+        for(int i=0;i<3;i++) {
+            d->bound[i]=(flags & (1u<<i))!=0;
+            d->reporting[i]=(flags & (1u<<(i+3)))!=0;
+        }
+        ESP_LOGI(TAG,"Restored NVS bind flags IEEE key=%s flags=0x%02X",key,flags);
+    }
+    char ep_key[16]; snprintf(ep_key,sizeof(ep_key),"%.14se",key);
+    uint8_t saved_ep=0;
+    if(nvs_get_u8(h,ep_key,&saved_ep)==ESP_OK && saved_ep>0 && saved_ep<241) {
+        d->ep=saved_ep;
+        /* Known TS0201 endpoint 1 supports temperature, humidity, battery. */
+        if(!memcmp(d->ieee,test_ieee,8) && saved_ep==1) {
+            d->temp=true; d->hum=true; d->batt=true;
+            strcpy(d->manufacturer,"_TZ3000_yupc0pb7");
+            strcpy(d->model,"TS0201");
+            d->manufacturer_known=d->model_known=d->quirk_humidity_x10=true;
+        }
+        ESP_LOGI(TAG,"Restored sensor endpoint=%u",d->ep);
+    }
+    nvs_close(h);
+}
+static void save_binding_state(device_t *d) {
+    nvs_handle_t h;
+    char key[16]; nvs_key(d->ieee,key);
+    uint8_t flags=0;
+    for(int i=0;i<3;i++) {
+        if(d->bound[i]) flags|=(1u<<i);
+        if(d->reporting[i]) flags|=(1u<<(i+3));
+    }
+    esp_err_t err=nvs_open("zb_bind",NVS_READWRITE,&h);
+    if(err!=ESP_OK) { ESP_LOGE(TAG,"NVS open: %s",esp_err_to_name(err)); return; }
+    err=nvs_set_u8(h,key,flags);
+    if(err==ESP_OK && d->ep) {
+        char ep_key[16]; snprintf(ep_key,sizeof(ep_key),"%.14se",key);
+        err=nvs_set_u8(h,ep_key,d->ep);
+    }
+    if(err==ESP_OK) err=nvs_commit(h);
+    if(err!=ESP_OK) ESP_LOGE(TAG,"NVS binding save failed: %s",esp_err_to_name(err));
+    else ESP_LOGI(TAG,"Saved bind flags key=%s flags=0x%02X",key,flags);
+    nvs_close(h);
+}
 static device_t *remember(uint16_t nwk,const uint8_t *ieee) {
     device_t *d=by_ieee(ieee);
     if(!d) for(int i=0;i<MAX_DEVICES;i++) if(!devices[i].used) {
         d=&devices[i]; memset(d,0,sizeof(*d)); d->used=true; break;
     }
-    if(d) { d->nwk=nwk; memcpy(d->ieee,ieee,8); }
+    if(d) {
+        bool fresh = !memcmp(d->ieee,"\0\0\0\0\0\0\0\0",8);
+        d->nwk=nwk; memcpy(d->ieee,ieee,8);
+        if(fresh) load_binding_state(d);
+    }
     return d;
 }
 static void publish_number(device_t *d,const char *metric,double value) {
@@ -129,9 +192,10 @@ static void read_tick(uint8_t index) {
 
 /* Binding: sensor server cluster -> coordinator IEEE, endpoint 1.
  * One bind request at a time. Reporting setup follows each successful bind. */
+static uint8_t state_index(uint8_t step) { return step==0?1:step==1?0:2; }
 static uint16_t bind_cluster(device_t *d,uint8_t step) {
-    if(step==0 && d->temp) return 0x0402;
-    if(step==1 && d->hum) return 0x0405;
+    if(step==0 && d->hum) return 0x0405;
+    if(step==1 && d->temp) return 0x0402;
     if(step==2 && d->batt) return 0x0001;
     return 0;
 }
@@ -183,13 +247,14 @@ static void bind_cb(esp_zb_zdp_status_t status,void *ctx) {
     uint16_t cluster=bind_cluster(d,d->bind_step);
     ESP_LOGI(TAG,"Bind response NWK=0x%04X cluster=0x%04X status=%u",d->nwk,cluster,(unsigned)status);
     if(status==ESP_ZB_ZDP_STATUS_SUCCESS && cluster) {
-        d->bound[d->bind_step]=true;
+        d->bound[state_index(d->bind_step)]=true;
+        save_binding_state(d);
         /* Configure reporting after bind response, not simultaneously with next bind. */
         esp_zb_scheduler_alarm(config_tick,(uint8_t)(d-devices),BIND_GAP_MS);
     } else {
         /* A sleepy device can miss binding requests. Retry humidity at most
          * twice, with a longer gap; do not disturb a successful temperature bind. */
-        if(d->bind_step==1 && d->bind_retries[1]<2) {
+        if(d->bind_step==0 && d->bind_retries[1]<2) {
             d->bind_retries[1]++;
             ESP_LOGW(TAG,"Humidity bind failed; retry %u/2 in 60s",d->bind_retries[1]);
             esp_zb_scheduler_alarm(bind_next,(uint8_t)(d-devices),60000);
@@ -213,8 +278,15 @@ static void bind_next(uint8_t index) {
     if(index>=MAX_DEVICES) return;
     device_t *d=&devices[index];
     if(!d->used || !d->ep || !d->binding) return;
-    while(d->bind_step<3 && (!bind_cluster(d,d->bind_step) || d->bound[d->bind_step])) d->bind_step++;
+    while(d->bind_step<3 && (!bind_cluster(d,d->bind_step) || (d->bound[state_index(d->bind_step)] && d->reporting[state_index(d->bind_step)]))) d->bind_step++;
     if(d->bind_step>=3) { d->binding=false; ESP_LOGI(TAG,"Binding sequence finished NWK=0x%04X",d->nwk); return; }
+    if(d->bound[state_index(d->bind_step)] && !d->reporting[state_index(d->bind_step)]) {
+        ESP_LOGI(TAG,"Binding already saved; configuring missing reporting cluster=0x%04X",bind_cluster(d,d->bind_step));
+        config_reporting(d,bind_cluster(d,d->bind_step));
+        d->bind_step++;
+        esp_zb_scheduler_alarm(bind_next,index,BIND_GAP_MS);
+        return;
+    }
     uint16_t cluster=bind_cluster(d,d->bind_step);
     esp_zb_zdo_bind_req_param_t req={0};
     memcpy(req.src_address,d->ieee,8);
@@ -231,7 +303,7 @@ static void start_binding(device_t *d) {
     if(!d || !d->ep || d->binding) return;
     d->binding=true; d->bind_step=0;
     d->bind_retries[1]=0;
-    esp_zb_scheduler_alarm(bind_next,(uint8_t)(d-devices),BIND_GAP_MS);
+    esp_zb_scheduler_alarm(bind_next,(uint8_t)(d-devices),100);
 }
 
 typedef struct { uint16_t nwk; uint8_t ep; } interview_t;
@@ -251,6 +323,7 @@ static void simple_cb(esp_zb_zdp_status_t status,esp_zb_af_simple_desc_1_1_t *de
         }
         if(temp || hum) {
             d->ep=desc->endpoint; d->temp=temp; d->hum=hum; d->batt=batt;
+            save_binding_state(d);
             if(!d->manufacturer_known || !d->model_known) {
                 start_reads(d); /* Identify before publishing humidity */
             } else {
@@ -354,7 +427,14 @@ static esp_err_t action_handler(esp_zb_core_action_callback_id_t id,const void *
         }
     } else if(id==ESP_ZB_CORE_CMD_REPORT_CONFIG_RESP_CB_ID) {
         const esp_zb_zcl_cmd_config_report_resp_message_t *m=message;
-        if(m) ESP_LOGI(TAG,"Configure report response cluster=0x%04X status=%u",m->info.cluster,(unsigned)m->info.status);
+        if(m) {
+            ESP_LOGI(TAG,"Configure report response cluster=0x%04X status=%u",m->info.cluster,(unsigned)m->info.status);
+            device_t *d=by_nwk(m->info.src_address.u.short_addr);
+            if(d && m->info.status==ESP_ZB_ZCL_STATUS_SUCCESS) {
+                int i=(m->info.cluster==0x0402)?0:(m->info.cluster==0x0405)?1:(m->info.cluster==0x0001)?2:-1;
+                if(i>=0) { d->reporting[i]=true; save_binding_state(d); }
+            }
+        }
     }
     return ESP_OK;
 }
@@ -378,7 +458,9 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal) {
         if(esp_zb_bdb_is_factory_new()) commission(ESP_ZB_BDB_MODE_NETWORK_FORMATION);
         else {
             ESP_LOGI(TAG,"Restored network: channel=%u PAN=0x%04X",esp_zb_get_current_channel(),esp_zb_get_pan_id());
-            esp_zb_scheduler_alarm(test_interview,0,START_DELAY_MS);
+            /* No immediate ZDO interview of sleeping sensor on coordinator boot.
+             * Wait for announce; a stored endpoint is loaded from NVS. */
+            ESP_LOGI(TAG,"Waiting for device activity; no forced sleepy-device interview");
             commission(ESP_ZB_BDB_MODE_NETWORK_STEERING); /* test only */
         }
         break;
@@ -397,7 +479,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal) {
         uart_line(line);
         device_t *d=remember(a->device_short_addr,a->ieee_addr);
         if(d) {
-            if(d->ep && (d->bound[0] || d->bound[1] || d->bound[2])) {
+            if(d->ep && (d->temp || d->hum || d->batt)) {
                 ESP_LOGI(TAG,"Known device awake; retry missing binds (temperature preserved)");
                 start_binding(d);
             } else interview(a->device_short_addr);
@@ -430,7 +512,7 @@ void app_main(void) {
     ESP_ERROR_CHECK(uart_driver_install(UART_PORT,2048,2048,0,NULL,0));
     ESP_ERROR_CHECK(uart_param_config(UART_PORT,&uart));
     ESP_ERROR_CHECK(uart_set_pin(UART_PORT,UART_TX_GPIO,UART_RX_GPIO,UART_PIN_NO_CHANGE,UART_PIN_NO_CHANGE));
-    ESP_LOGI(TAG,"Zigbee coordinator v4.3 starting");
+    ESP_LOGI(TAG,"Zigbee coordinator v4.5 starting");
     uart_line("{\"event\":\"boot\",\"version\":4}");
     if(xTaskCreate(zigbee_task,"zigbee",8192,NULL,5,NULL)!=pdPASS) ESP_LOGE(TAG,"Zigbee task creation failed");
 }
